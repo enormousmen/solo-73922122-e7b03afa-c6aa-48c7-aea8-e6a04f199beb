@@ -9,6 +9,12 @@
 * 采样器线程睡过头而错过的刻度不会补采：每个任务对每个错过的到点刻度
   记一次漏采（``missed``），之后按原计划继续。
 * 单个任务取消不影响其他任务；任务到期或取消后定稿，报告快照不再变化。
+* 所有帧文本进入进程级常驻 :class:`FramePool` 做驻留（interning）：
+  同一段帧文本无论出现在多少份报告、多少条调用栈里，常驻内存只保留一份；
+  各任务仍以完整调用栈为单位独立计数，互不影响。
+* 对外快照分两阶段生成：锁内只收集轻量草稿（计数 + 驻留对象引用），
+  锁外再还原成列表/字符串。慢查询因此不会阻塞取栈、开单与取消，
+  查询期间的后续变化留待下一次读取。
 """
 
 from __future__ import annotations
@@ -17,11 +23,15 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 TICK_NS = 100_000_000  # 单调时钟 100 毫秒刻度
 ALLOWED_INTERVALS_MS = (100, 200, 400)
 MAX_DURATION_S = 3600.0
+
+# 目标线程已消失（例如已退出）时，取栈返回空列表；沿用历史约定，
+# 对外报告中该条栈以单帧占位文本呈现。
+EMPTY_STACK_TEXT = "<target thread not found>"
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -68,12 +78,65 @@ def extract_target_stack(target_ident: int) -> List[str]:
     return frames
 
 
+class FramePool:
+    """进程级常驻帧文本驻留池（持有方为 :class:`Sampler`）。
+
+    * :meth:`intern_frames` 逐帧驻留：相同文本（``str.__eq__`` 判定，
+      Unicode 规范化由调用方保证）在池中只保留一个 ``str`` 对象，
+      返回的帧元组里每个元素都是池内常驻对象的引用。
+    * 同一完整调用栈的帧元组同样驻留，跨任务复用同一个 tuple 对象。
+    * 所有方法仅在采样器条件锁内调用，因此无需额外加锁。
+    """
+
+    def __init__(self) -> None:
+        self._frames: Dict[str, str] = {}
+        self._stacks: Dict[Tuple[str, ...], Tuple[str, ...]] = {}
+        self._frame_bytes = 0  # 常驻帧文本的 UTF-8 字节数累计
+
+    def intern_frames(self, frames: List[str]) -> Tuple[str, ...]:
+        """把一整条调用栈驻留进池，返回引用池内对象的帧元组。"""
+        interned: List[str] = []
+        for text in frames:
+            shared = self._frames.get(text)
+            if shared is None:
+                # 以新文本为字典键：键与值是同一个常驻 str 对象。
+                self._frames[text] = text
+                shared = text
+                self._frame_bytes += len(text.encode("utf-8"))
+            interned.append(shared)
+        stack = tuple(interned)
+        cached = self._stacks.get(stack)
+        if cached is None:
+            self._stacks[stack] = stack
+            cached = stack
+        return cached
+
+    @property
+    def frame_count(self) -> int:
+        """常驻的不同帧文本条数。"""
+        return len(self._frames)
+
+    @property
+    def frame_bytes(self) -> int:
+        """全部常驻帧文本的 UTF-8 字节数（每段唯一文本只计一次）。"""
+        return self._frame_bytes
+
+    @property
+    def stack_count(self) -> int:
+        """常驻的不同调用栈条数。"""
+        return len(self._stacks)
+
+
 @dataclass
 class SamplingSession:
     """一份采样任务的全部状态。
 
     到点刻度集合为 ``start_tick, start_tick+step, ...``，均小于
     ``end_tick``；``step`` 为 1/2/4 个 100ms 刻度。
+
+    ``stack_counts`` 的键是 :class:`FramePool` 驻留后的帧元组，
+    同一条调用栈在不同任务里引用同一个常驻 tuple；定稿报告同样
+    只引用池内帧文本，不复制字符串。
     """
 
     id: str
@@ -83,7 +146,7 @@ class SamplingSession:
     end_tick: int
     step: int
     created_monotonic_s: float
-    stack_counts: Dict[str, int] = field(default_factory=dict)
+    stack_counts: Dict[Tuple[str, ...], int] = field(default_factory=dict)
     missed: int = 0
     canceled: bool = False
     finalized: bool = False
@@ -104,12 +167,28 @@ class SamplingSession:
             return False
         return (tick - self.start_tick) % self.step == 0
 
-    def snapshot(self) -> dict:
-        """对外只读视图；定稿后返回的是定稿时冻结的报告快照。"""
+    def stacks_draft(self) -> List[Tuple[Tuple[str, ...], int]]:
+        """锁内调用：返回按现有规则排好序的轻量草稿（不构造输出对象）。
+
+        排序沿用旧规则：先按次数降序，次数相同按栈文本升序
+        （以换行拼接整栈后的字典序为准），保证对外字段顺序不变。
+        """
+        return sorted(
+            self.stack_counts.items(),
+            key=lambda kv: (-kv[1], "\n".join(kv[0])),
+        )
+
+    def snapshot_draft(self) -> dict:
+        """锁内调用：收集生成只读视图所需的全部轻量数据。
+
+        定稿任务直接返回定稿时冻结的报告（同样只引用常驻帧文本）；
+        运行中任务返回草稿，文本还原留给锁外的渲染阶段完成。
+        """
         if self.finalized and self.report is not None:
             # 报告本身在定稿时构造为全新对象，后续不再被修改，直接返回即可。
-            return self.report
+            return {"finalized": True, "report": self.report}
         return {
+            "finalized": False,
             "id": self.id,
             "interval_ms": self.interval_ms,
             "duration_s": self.duration_s,
@@ -119,14 +198,7 @@ class SamplingSession:
             "collected": self.collected,
             "missed": self.missed,
             "canceled": self.canceled,
-            "finalized": False,
-            "stacks": [
-                {"stack": key.split("\n"), "count": count}
-                for key, count in sorted(
-                    self.stack_counts.items(),
-                    key=lambda kv: (-kv[1], kv[0]),
-                )
-            ],
+            "stacks_draft": self.stacks_draft(),
         }
 
 
@@ -145,6 +217,8 @@ class Sampler:
         self._stack_provider = stack_provider or extract_target_stack
         self._clock_ns = clock_ns
         self._wakeup = threading.Event()
+        # 常驻帧池：运行中与已定稿报告共用同一份帧文本。
+        self._frame_pool = FramePool()
 
         def default_sleeper() -> None:
             # 睡到下一个 100ms 刻度边界，保证唤醒点不漂移、不漏刻度；
@@ -236,31 +310,89 @@ class Sampler:
             return session.report  # type: ignore[return-value]
 
     def list_sessions(self) -> List[dict]:
+        """全部任务的对外只读视图（两阶段：锁内取草稿，锁外还原文本）。"""
         with self._cond:
-            return [s.snapshot() for s in self._sessions.values()]
+            drafts = [
+                s.snapshot_draft() for s in self._sessions.values()
+            ]
+        return [self.render_snapshot(d) for d in drafts]
 
     def get_session(self, session_id: str) -> Optional[dict]:
         with self._cond:
             session = self._sessions.get(session_id)
-            return session.snapshot() if session else None
+            draft = session.snapshot_draft() if session else None
+        if draft is None:
+            return None
+        return self.render_snapshot(draft)
+
+    def state_snapshot(self) -> dict:
+        """同一次加锁内取齐 /api/state 所需的全部数据。
+
+        取栈总数、帧池统计与各任务草稿来自同一个受锁保护的采样进度
+        瞬间，因此对外呈现的数字彼此一致；草稿之外的文本还原在锁外
+        完成，期间采样线程可继续取栈、开单与取消，那些变化只会体现
+        在下一次读取中。
+        """
+        with self._cond:
+            drafts = [
+                s.snapshot_draft() for s in self._sessions.values()
+            ]
+            return {
+                "total_captures": self._total_captures,
+                "frame_pool_frames": self._frame_pool.frame_count,
+                "frame_pool_bytes": self._frame_pool.frame_bytes,
+                "frame_pool_stacks": self._frame_pool.stack_count,
+                "session_drafts": drafts,
+            }
 
     @property
     def total_captures(self) -> int:
         with self._cond:
             return self._total_captures
 
+    @property
+    def frame_pool(self) -> FramePool:
+        return self._frame_pool
+
     # ------------------------------------------------------------------ 内部逻辑
+    def _render_stacks(
+        self, draft: List[Tuple[Tuple[str, ...], int]]
+    ) -> List[dict]:
+        """锁外执行：把驻留帧元组草稿还原为 API 字段（list 结构）。
+
+        帧字符串直接引用常驻池里的同一个 ``str`` 对象，不复制文本；
+        排序在锁内草稿阶段已经完成，这里只做结构转换。
+        """
+        return [
+            {"stack": list(frames), "count": count}
+            for frames, count in draft
+        ]
+
+    def render_snapshot(self, draft: dict) -> dict:
+        """锁外执行：把 :meth:`SamplingSession.snapshot_draft` 还原为完整视图。"""
+        if draft["finalized"]:
+            return draft["report"]
+        return {
+            "id": draft["id"],
+            "interval_ms": draft["interval_ms"],
+            "duration_s": draft["duration_s"],
+            "start_tick": draft["start_tick"],
+            "end_tick": draft["end_tick"],
+            "planned_samples": draft["planned_samples"],
+            "collected": draft["collected"],
+            "missed": draft["missed"],
+            "canceled": draft["canceled"],
+            "finalized": False,
+            "stacks": self._render_stacks(draft["stacks_draft"]),
+        }
+
     def _finalize(self, session: SamplingSession, *, reason: str) -> None:
         """把任务定稿为不再变化的报告快照。调用方需持有 ``self._cond``。"""
         session.finalized = True
         session.finished_monotonic_s = self._clock_ns() / 1_000_000_000
-        stacks = [
-            {"stack": key.split("\n"), "count": count}
-            for key, count in sorted(
-                session.stack_counts.items(),
-                key=lambda kv: (-kv[1], kv[0]),
-            )
-        ]
+        # 定稿报告的 stacks 同样只引用帧池里的常驻字符串，不复制文本；
+        # 草稿排序规则与运行中快照完全一致。
+        stacks = self._render_stacks(session.stacks_draft())
         session.report = {
             "id": session.id,
             "interval_ms": session.interval_ms,
@@ -360,16 +492,17 @@ class Sampler:
                     session.missed += 1
             elif due:
                 # 当前刻度：所有到点任务共用一次真实取栈。
-                stack = self._stack_provider(self._target_ident)
+                raw_stack = self._stack_provider(self._target_ident)
                 self._total_captures += 1
-                key = (
-                    "\n".join(stack)
-                    if stack
-                    else "<target thread not found>"
+                # 目标线程不存在时沿用历史占位文本；其余按真实帧文本驻留。
+                frames = (
+                    [EMPTY_STACK_TEXT] if not raw_stack else raw_stack
                 )
+                # 驻留后的帧元组在帧池里全局唯一：同栈、同帧只留一份文本。
+                stack = self._frame_pool.intern_frames(frames)
                 for session in due:
-                    session.stack_counts[key] = (
-                        session.stack_counts.get(key, 0) + 1
+                    session.stack_counts[stack] = (
+                        session.stack_counts.get(stack, 0) + 1
                     )
             # 到期任务定稿（end_tick 为排他上界，tick == end_tick 不到点）。
             for session in active_sessions():

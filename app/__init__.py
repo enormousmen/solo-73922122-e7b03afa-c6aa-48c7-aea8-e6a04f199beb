@@ -35,12 +35,21 @@ def create_app() -> Flask:
 
     @app.get("/api/state")
     def get_state():
+        # 一次加锁取齐采样进度：取栈总数与各任务快照反映同一瞬间，
+        # 帧文本的列表还原在锁外完成，不阻塞采样线程的取栈/开单/取消。
+        snap = sampler.state_snapshot()
+        sessions = [sampler.render_snapshot(d) for d in snap["session_drafts"]]
         return jsonify(
             {
-                "total_captures": sampler.total_captures,
+                "total_captures": snap["total_captures"],
                 "tick_ms": 100,
                 "allowed_intervals_ms": ALLOWED_INTERVALS_MS,
-                "sessions": sampler.list_sessions(),
+                # 常驻帧池：相同帧文本全局只留一份，这里给出其规模与
+                # UTF-8 字节占用（每段唯一帧文本只计一次）。
+                "frame_pool_frames": snap["frame_pool_frames"],
+                "frame_pool_stacks": snap["frame_pool_stacks"],
+                "frame_pool_bytes": snap["frame_pool_bytes"],
+                "sessions": sessions,
                 "worker": worker.stats(),
             }
         )
@@ -64,10 +73,10 @@ def create_app() -> Flask:
                 "error": f"duration_s 必须在 (0, {MAX_DURATION_S}] 之间",
             }), 400
         session_id = uuid.uuid4().hex[:12]
-        session = sampler.start_session(
+        sampler.start_session(
             session_id, duration_s=duration_s, interval_ms=interval_ms
         )
-        return jsonify(session.snapshot()), 201
+        return jsonify(sampler.get_session(session_id)), 201
 
     @app.post("/api/sessions/<session_id>/cancel")
     def cancel_session(session_id: str):
