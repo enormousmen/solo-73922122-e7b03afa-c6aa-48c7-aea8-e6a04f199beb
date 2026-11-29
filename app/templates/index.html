@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>线程栈采样台</title>
+  <style>
+    :root {
+      --bg: #0f1420;
+      --panel: #182032;
+      --line: #2a3650;
+      --text: #e6ebf5;
+      --muted: #93a0b8;
+      --accent: #5aa7ff;
+      --ok: #46c98e;
+      --warn: #f0b455;
+      --danger: #ef6a6a;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 24px;
+      background: var(--bg); color: var(--text);
+      font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .sub { color: var(--muted); margin-bottom: 20px; }
+    .panel {
+      background: var(--panel); border: 1px solid var(--line);
+      border-radius: 10px; padding: 16px; margin-bottom: 18px;
+    }
+    .stat-row { display: flex; gap: 24px; flex-wrap: wrap; }
+    .stat { min-width: 150px; }
+    .stat .k { color: var(--muted); font-size: 12px; }
+    .stat .v { font-size: 22px; font-weight: 600; }
+    form { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input, select, button {
+      background: #0e1626; color: var(--text);
+      border: 1px solid var(--line); border-radius: 8px;
+      padding: 8px 10px; font-size: 14px;
+    }
+    button { cursor: pointer; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #08111f; font-weight: 600; }
+    button.danger { color: var(--danger); border-color: var(--danger); background: transparent; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; }
+    .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; }
+    .tag.running { background: #1d3a5f; color: var(--accent); }
+    .tag.done { background: #1e3d2f; color: var(--ok); }
+    .tag.canceled { background: #4a3320; color: var(--warn); }
+    .mono { font-family: var(--mono); font-size: 12px; }
+    .stack-box {
+      background: #0c1322; border: 1px solid var(--line); border-radius: 8px;
+      padding: 8px 10px; margin: 6px 0; white-space: pre-wrap;
+    }
+    .stack-count { color: var(--accent); font-weight: 600; }
+    .miss { color: var(--danger); font-weight: 600; }
+    .err { color: var(--danger); margin-top: 8px; min-height: 1.2em; }
+    .frozen-note { color: var(--muted); font-size: 12px; }
+    details summary { cursor: pointer; color: var(--accent); }
+  </style>
+</head>
+<body>
+  <h1>线程栈采样台</h1>
+  <div class="sub">
+    针对内置 Python 服务的同一工作线程
+    <span class="mono" id="worker-name">…</span>
+    （ident=<span class="mono" id="worker-ident">…</span>）。
+    所有任务对齐单调时钟 100 毫秒刻度；同一刻度多任务到点只真实取栈一次；
+    错过的拍只记漏采、不补拍；定稿报告不再变化。
+  </div>
+
+  <div class="panel">
+    <div class="stat-row">
+      <div class="stat"><div class="k">采样器实际取栈总数</div><div class="v" id="total-captures">0</div></div>
+      <div class="stat"><div class="k">采样任务数</div><div class="v" id="session-count">0</div></div>
+      <div class="stat"><div class="k">工作线程已完成任务</div><div class="v" id="jobs-done">0</div></div>
+      <div class="stat"><div class="k">节拍刻度</div><div class="v">100 ms</div></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <form id="start-form">
+      <label>时长（秒，≤ {{ max_duration }}）
+        <input name="duration_s" type="number" min="0.1" step="0.1" value="3" required>
+      </label>
+      <label>间隔（毫秒）
+        <select name="interval_ms">
+          {% for ms in intervals %}<option value="{{ ms }}">{{ ms }}</option>{% endfor %}
+        </select>
+      </label>
+      <button class="primary" type="submit">新开一份采样</button>
+    </form>
+    <div class="err" id="form-error"></div>
+  </div>
+
+  <div class="panel">
+    <table>
+      <thead>
+        <tr>
+          <th>任务</th><th>间隔</th><th>计划/实采/漏采</th><th>状态</th><th>调用栈报告</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="session-rows"></tbody>
+    </table>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => (
+    {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]
+  ));
+}
+
+function renderStacks(stacks) {
+  if (!stacks.length) return '<div class="frozen-note">（未采到调用栈）</div>';
+  return stacks.map((item) => `
+    <div class="stack-box mono"><span class="stack-count">×${item.count}</span>
+${item.stack.map(esc).join("\n")}</div>`).join("");
+}
+
+function renderRow(s) {
+  const status = !s.finalized
+    ? '<span class="tag running">进行中</span>'
+    : (s.canceled
+        ? '<span class="tag canceled">已取消并定稿</span>'
+        : '<span class="tag done">到期定稿</span>');
+  const note = s.finalized
+    ? `<div class="frozen-note">报告已定稿，保持原样（${esc(s.finish_reason || "")}）</div>` : "";
+  const cancelBtn = s.finalized
+    ? '<button disabled>取消</button>'
+    : `<button class="danger" data-cancel="${esc(s.id)}">取消这份</button>`;
+  return `
+    <tr data-id="${esc(s.id)}">
+      <td class="mono">${esc(s.id)}</td>
+      <td>${s.interval_ms} ms</td>
+      <td>${s.planned_samples} / <b>${s.collected}</b> / <span class="miss">${s.missed}</span></td>
+      <td>${status}</td>
+      <td><details ${s.finalized ? "open" : ""}><summary>各调用栈次数</summary>${renderStacks(s.stacks)}${note}</details></td>
+      <td>${cancelBtn}</td>
+    </tr>`;
+}
+
+async function refresh() {
+  const r = await fetch("/api/state");
+  const state = await r.json();
+  $("total-captures").textContent = state.total_captures;
+  $("session-count").textContent = state.sessions.length;
+  $("jobs-done").textContent = state.worker.jobs_done;
+  $("worker-name").textContent = state.worker.name;
+  $("worker-ident").textContent = state.worker.ident;
+  $("session-rows").innerHTML = state.sessions.map(renderRow).join("");
+}
+
+$("start-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("form-error").textContent = "";
+  const fd = new FormData(e.target);
+  try {
+    const r = await fetch("/api/sessions", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        duration_s: parseFloat(fd.get("duration_s")),
+        interval_ms: parseInt(fd.get("interval_ms"), 10),
+      }),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || "创建失败");
+    e.target.reset();
+    refresh();
+  } catch (err) {
+    $("form-error").textContent = err.message;
+  }
+});
+
+$("session-rows").addEventListener("click", async (e) => {
+  const id = e.target.dataset && e.target.dataset.cancel;
+  if (!id) return;
+  e.target.disabled = true;
+  const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/cancel`, {method: "POST"});
+  if (!r.ok) {
+    $("form-error").textContent = (await r.json()).error || "取消失败";
+  }
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 500);
+</script>
+</body>
+</html>
